@@ -47,15 +47,18 @@ if __name__ == "__main__":
     p.add_argument("--speak", action="store_true", help="also render and check spoken replies (slow)")
     a = p.parse_args()
 
-    rows = list(csv.DictReader(open(HERE / "own_questions.tsv"), delimiter="\t"))[: a.limit]
-    asr, eng, work = indicconformer(), Engine(port=19100), Path(tempfile.mkdtemp(prefix="ask_"))
+    with open(HERE / "own_questions.tsv", encoding="utf-8") as qf:
+        rows = list(csv.DictReader(qf, delimiter="\t"))[: a.limit]
+    asr, eng = indicconformer(), Engine(port=19100)
     replies = HERE / "results/minicpmo_replies"
     replies.mkdir(parents=True, exist_ok=True)
     out = HERE / "results/minicpmo_own_questions.jsonl"
     recs = []
-    with open(out, "w") as f:
+    with tempfile.TemporaryDirectory(prefix="ask_") as tmp, open(out, "w", encoding="utf-8") as f:
+        work = Path(tmp)
         for r in rows:
-            subprocess.run(["say", "-v", "Vani", "-o", str(work / "q.aiff"), r["text"]], check=True)
+            subprocess.run(["say", "-v", "Vani", "-o", str(work / "q.aiff"), "-f", "-"],
+                           input=r["text"], text=True, check=True)
             q = to_16k(work / "q.aiff", work / f"{r['id']}.wav")
             t = time.perf_counter()
             text, wav = eng.ask(q, SYSTEM, use_tts=a.speak)

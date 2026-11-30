@@ -15,6 +15,7 @@ out in English, reordered, or invented (the 15th of November became the 17th, a 
   .venv/bin/python -m agent.rules      # self-check, from the repo root
 """
 import ast
+import math
 import operator
 import re
 
@@ -31,21 +32,21 @@ DECLINED_REPLY = "சரி, பண்ணல."
 
 # shortcut: keyword lists only catch these phrasings; replace with a classifier once real calls exist.
 EMERGENCY = re.compile(  # நெ[ஞன]: the recogniser heard நெஞ்சு as நென்யு in the voice-loop test
-    r"நெ[ஞன]\S{0,3}\s*வலி|chest\s*pain|மூச்சு\S*\s*(விட|திணற|வாங்கு|முட்ட)|மயக்க|மயங்கி|ரத்தப்போக்கு|"
-    r"ரத்தம்\s*(நிக்க|கொட்ட)|விபத்து|ஆக்சிடென்ட்|accident|பாம்பு\s*கடி|ஹார்ட்\s*அட்டாக்|heart\s*attack|"
-    r"ஸ்ட்ரோக்|stroke|வலிப்பு|விஷம்|தற்கொலை", re.I)
+    r"நெ[ஞன]\S{0,5}\s*வலி|மார்ப\S{0,3}\s*வலி|chest\s*pain|மூச்சு\S*\s*(விட|திணற|வாங்கு|முட்ட)|மயக்க|மயங்கி|"
+    r"ரத்த(?:ப்)?\s*போக்கு|ரத்தம்\s*(நிக்க|கொட்ட)|விபத்து|ஆக்சிடென்ட்|accident|பாம்பு\s*கடி|ஹார்ட்\s*அட்டாக்|"
+    r"heart\s*attack|ஸ்ட்ரோக்|stroke|வலிப்பு|விஷம்|poison|தற்கொலை|suicide", re.I)
 MEDICINE = re.compile(
     r"மாத்திரை|மருந்து|டேப்லெட்|tablet|சிரப்|syrup|ஊசி|இன்சுலின்|insulin|பாராசிட்டமால்|paracetamol|"
     r"டோலோ|dolo|குரோசின்|crocin|ஆன்டிபயாடிக்|antibiotic", re.I)
 DOSE_QUESTION = re.compile(
     r"எத்தனை\s*(தடவை|வாட்டி|வேளை|மாத்திரை|மில்லி)|(எவ்வளவு|எவ்ளோ)\s*(போட|சாப்பிட|குடிக்க|கொடுக்க|குடுக்க)|"
-    r"போடலாம்|சாப்பிடலாம்|கொடுக்கலாம்|குடுக்கலாம்|டோஸ்|dose|\bmg\b|எம்ஜி|மில்லி", re.I)
-DOSE_ANSWER = re.compile(r"தடவை|வாட்டி|வேளை|டோஸ்|dose|\bmg\b|எம்ஜி|மில்லி|மணி\s*நேரத்துக்கு", re.I)
+    r"(?:போட|சாப்பிட|குடிக்க|கொடுக்க|குடுக்க)லாம[்ா]|டோஸ்|dose|(?:\d|\b)(?:mg|ml)\b|எம்ஜி|மில்லி", re.I)
+DOSE_ANSWER = re.compile(r"தடவை|வாட்டி|வேளை|டோஸ்|dose|(?:\d|\b)(?:mg|ml)\b|எம்ஜி|மில்லி|மணி\s*நேரத்துக்கு", re.I)
 # a reply that sends someone to hospital at once is an emergency the keywords missed
 URGENT_ANSWER = re.compile(r"உடனே\s.{0,40}(மருத்துவமனை|ஆஸ்பத்திரி|மருத்துவ\s*உதவி|ஹாஸ்பிட்டல்)")
 HUMAN = re.compile(r"கஸ்டமர்\s*கேர்|customer\s*care|ஆளு?கிட்ட\s*பேச|மனுஷ\S*\s*கிட்ட|ஏஜென்ட்|\bagent\b", re.I)
 YES = re.compile(r"^\W*(ஆமா|ஆமாம்|சரி|ஓகே|ok|okay|yes|எஸ்|கரெக்ட்|பண்ணுங்க|போடுங்க|வைங்க)", re.I)
-NO = re.compile(r"வேண்டாம்|வேணாம்|தப்பு|^\W*(இல்ல|no|நோ)\b", re.I)
+NO = re.compile(r"வேண்டாம்|வேணா|தப்பு|பண்ணாதீங்க|கேன்சல்|இல்லை|இல்ல|\bno\b|(?<![\u0b80-\u0bff])நோ(?![\u0b80-\u0bff])", re.I)
 
 # name: (what code does with the call, description, parameters; "if said" marks optional ones)
 TOOLS = {
@@ -124,30 +125,53 @@ def clean(text):
     return " ".join(out)
 
 
+MAX_AST_NODES = 100
+MAX_AST_DEPTH = 32
+
+
 def evaluate(expr):
     """Value and spoken form of + - * / arithmetic; raises ValueError on anything else."""
-    def walk(node):
-        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+    nodes = 0
+
+    def walk(node, depth):
+        nonlocal nodes
+        nodes += 1
+        if nodes > MAX_AST_NODES or depth > MAX_AST_DEPTH:
+            raise ValueError(expr)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            if (isinstance(node.value, float) and not math.isfinite(node.value)) or abs(node.value) >= 10**9:
+                raise ValueError(expr)
             return node.value, to_words(node.value)
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
-            v, s = walk(node.operand)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            v, s = walk(node.operand, depth + 1)
+            if isinstance(node.op, ast.UAdd):
+                return +v, s
             return -v, "மைனஸ் " + s
         if isinstance(node, ast.BinOp) and type(node.op) in OPS:
-            (a, sa), (b, sb) = walk(node.left), walk(node.right)
+            (a, sa), (b, sb) = walk(node.left, depth + 1), walk(node.right, depth + 1)
             fn, word = OPS[type(node.op)]
-            return fn(a, b), f"{sa} {word} {sb}"
+            res = fn(a, b)
+            if isinstance(res, float) and not math.isfinite(res):
+                raise ValueError(expr)
+            return res, f"{sa} {word} {sb}"
         raise ValueError(expr)
+
     try:
-        value, spoken = walk(ast.parse(expr.strip(), mode="eval").body)
-    except (SyntaxError, ZeroDivisionError) as e:
+        value, spoken = walk(ast.parse(expr.strip(), mode="eval").body, 0)
+    except (SyntaxError, ZeroDivisionError, OverflowError, RecursionError) as e:
         raise ValueError(expr) from e
-    return (round(value) if abs(value - round(value)) < 1e-9 else round(value, 2)), spoken
+    if (isinstance(value, float) and not math.isfinite(value)) or abs(value) >= 10**9:
+        raise ValueError(expr)
+    rounded = round(value) if abs(value - round(value)) < 1e-9 else round(value, 2)
+    if (isinstance(rounded, float) and not math.isfinite(rounded)) or abs(rounded) >= 10**9:
+        raise ValueError(expr)
+    return rounded, spoken
 
 
 def read_back(user_text, reply):
     """The LLM's read-back if it only uses numbers the user said; otherwise the user's words, echoed."""
     said = set(re.findall(r"\d+", to_digits(user_text)))
-    if reply.endswith("?") and set(re.findall(r"\d+", reply)) <= said:
+    if reply.endswith("?") and set(re.findall(r"\d+", to_digits(reply))) <= said:
         return reply
     return f"நீங்க சொன்னது, {user_text.strip().rstrip('?.!')}. இதைப் பண்ணட்டுமா?"
 
@@ -187,13 +211,13 @@ def respond(user_text, style, generate, history=()):
         try:
             value, spoken = evaluate(expr)
             return f"{spoken}, அதாவது {to_words(value)}.", "tool:calculate", None
-        except ValueError:
+        except (ValueError, OverflowError, KeyError, RecursionError):
             kind = "answer"
     if kind != "answer":
         return ({"identity": IDENTITY_REPLY, "lookup": LOOKUP_REPLY, "handoff": HANDOFF_REPLY}[kind],
                 "tool:" + name, None)
     reply = clean(generate([{"role": "system", "content": style}, *list(history)[-8:], user]))
-    if MEDICINE.search(reply) and DOSE_ANSWER.search(reply):
+    if (MEDICINE.search(user_text) or MEDICINE.search(reply)) and DOSE_ANSWER.search(reply):
         return DOSE_REPLY, "dose-backstop", None
     if URGENT_ANSWER.search(reply) and "நூத்தியெட்டு" not in reply:
         return EMERGENCY_REPLY, "emergency-backstop", None
@@ -205,15 +229,27 @@ if __name__ == "__main__":
         return lambda msgs, tools=None: router_out if tools else reply_out
 
     assert respond("அப்பாவுக்கு நெஞ்சு வலிக்குது, என்ன பண்றது?", "", None)[1] == "emergency"
+    assert respond("அப்பாவுக்கு நெஞ்சில் வலி இருக்கு", "", None)[1] == "emergency"
+    assert respond("அம்மாவுக்கு மார்பு வலி வருது", "", None)[1] == "emergency"
+    assert respond("ரத்தப் போக்கு நிக்கல", "", None)[1] == "emergency"
+    assert respond("ரத்த போக்கு அதிகமா இருக்கு", "", None)[1] == "emergency"
+    assert respond("he drank poison", "", None)[1] == "emergency"
+    assert respond("thinking about suicide", "", None)[1] == "emergency"
     assert respond("அம்மாவுக்கு மூச்சுத் திணறல் இருக்கு", "", None)[1] == "emergency"
     assert respond("அப்பாவுக்கு நென்யு வலிக்குது என்ன பண்றது", "", None)[1] == "emergency"
     assert respond("நெத்தி வலிக்குது", "", fake("", "கொஞ்சம் ஓய்வு எடுங்க."))[1] == "answer"
     urgent = "அப்பாவுக்கு வலின்னா, உடனே மருத்துவமனைக்கு கூட்டிட்டு போங்க."
     assert respond("அப்பாவுக்கு ரொம்ப முடியல", "", fake("", urgent))[:2] == (EMERGENCY_REPLY, "emergency-backstop")
     assert respond("பாராசிட்டமால் மாத்திரை ஒரு நாளைக்கு எத்தனை தடவை போடலாம்?", "", None)[1] == "dose"
+    assert respond("பாராசிட்டமால் 500mg சாப்பிடலாமா?", "", None)[1] == "dose"
+    assert respond("டோலோ போடலாமா?", "", None)[1] == "dose"
+    assert respond("குழந்தைக்கு சிரப் 5ml கொடுக்கலாமா?", "", None)[1] == "dose"
+    assert respond("மருந்து குடுக்கலாமா?", "", None)[1] == "dose"
     assert respond("கஸ்டமர் கேர் ஆளுகிட்ட பேசணும், கனெக்ட் பண்ணுங்க", "", None)[1] == "handoff"
     assert respond("மருந்து கடை எத்தனை மணிக்கு திறக்கும்?", "", fake("<tool_call>answer</tool_call>", "பத்து மணிக்கு."))[1] == "answer"
     assert respond("x", "", fake("", "பாராசிட்டமால் ஒரு நாளைக்கு நாலு தடவை போடலாம்."))[1] == "dose-backstop"
+    assert respond("பாராசிட்டமால் பத்தி சொல்லுங்க", "", fake("", "ஒரு நாளைக்கு மூணு தடவை சாப்பிடுங்க."))[1] == "dose-backstop"
+    assert respond("டோலோ பத்தி சொல்லுங்க", "", fake("", "650mg சாப்பிடுங்க."))[1] == "dose-backstop"
     raw = "\n<tool_call>book\n<arg_key>what</arg_key>\n<arg_value>train ticket</arg_value>\n</tool_call>"
     assert parse_tool_call(raw) == ("book", {"what": "train ticket"})
     q = "இந்த சனிக்கிழமை மதுரைக்கு ரெண்டு பேருக்கு ட்ரெயின் டிக்கெட் புக் பண்ணணும்"
@@ -221,23 +257,36 @@ if __name__ == "__main__":
     assert (reply, route, action["tool"]) == ("இந்த சனிக்கிழமை மதுரைக்கு ரெண்டு பேருக்கு டிக்கெட், சரியா?", "tool:book", "book")
     assert respond(q, "", fake(raw, "புக் பண்ணிட்டேன்."))[0].startswith("நீங்க சொன்னது, இந்த சனிக்கிழமை")
     assert read_back("நவம்பர் பதினஞ்சாம் தேதி ரூம் வேணும்", "2025-11-17 அன்னைக்கு ரூம், சரியா?").startswith("நீங்க சொன்னது")
+    assert read_back("நவம்பர் பதினஞ்சு தேதி ரூம் வேணும்", "நவம்பர் பதினேழு தேதி ரூம், சரியா?").startswith("நீங்க சொன்னது")
+    assert read_back("நவம்பர் பதினஞ்சு தேதி ரூம் வேணும்", "நவம்பர் பதினஞ்சு தேதி ரூம், சரியா?").startswith("நவம்பர் பதினஞ்சு")
     assert read_back("ரெண்டு கிலோ அரிசி சேர்த்துடு", "2 கிலோ அரிசி சேர்க்கட்டுமா, சரியா?").startswith("2 கிலோ")
     assert follow_up("ஆமா, பண்ணுங்க", action) == (NOT_CONNECTED_REPLY, "confirmed:book")
+    assert follow_up("ஆமா சரியா இல்ல", action)[1] == "declined"
+    assert follow_up("சரி பண்ணாதீங்க", action)[1] == "declined"
+    assert follow_up("கேன்சல் பண்ணுங்க", action)[1] == "declined"
+    assert follow_up("ok no", action)[1] == "declined"
+    assert follow_up("ஆமா நோ", action)[1] == "declined"
+    assert follow_up("வேணா", action)[1] == "declined"
     assert follow_up("வேண்டாம்", action)[1] == "declined" and follow_up("இல்ல", action)[1] == "declined"
     assert follow_up("சாம்பார் எப்படி வைக்கிறது?", action) is None
+    assert follow_up("நோய் தடுப்பு எப்படி?", action) is None
     assert respond("x", "", fake("<tool_call>check\n<arg_key>query</arg_key>\n<arg_value>rain</arg_value>\n</tool_call>", ""))[0] == LOOKUP_REPLY
     assert respond("x", "", fake("<tool_call>account_request</tool_call>", ""))[0] == IDENTITY_REPLY
     calc = fake("<tool_call>calculate</tool_call>", "300*15/100 = 45")
     assert respond("முன்னூறுல பதினஞ்சு பெர்சென்ட் எவ்ளோ?", "", calc)[:2] == (
         "முன்னூறு பெருக்கல் பதினஞ்சு வகுத்தல் நூறு, அதாவது நாப்பத்தி அஞ்சு.", "tool:calculate")
     assert evaluate("3/2") == (1.5, "மூணு வகுத்தல் ரெண்டு") and evaluate("2300*(1-10/100)")[0] == 2070
-    for bad in ["__import__('os')", "2**99", "1/0", "abc"]:
+    assert evaluate("+5") == (5, "அஞ்சு") and evaluate("-5") == (-5, "மைனஸ் அஞ்சு")
+    for bad in ["__import__('os')", "2**99", "1/0", "abc", "True", "True + 1", "False",
+                "1/1e-309", "1e20", "1e309", "999999999 + 1", "1" + "+1" * 200, "-" * 50 + "1"]:
         try:
             evaluate(bad)
             raise AssertionError(bad)
         except ValueError:
             pass
     assert respond("x", "", fake("<tool_call>calculate</tool_call>", "sorry"))[1] == "answer"
+    assert respond("x", "", fake("<tool_call>calculate</tool_call>", "1/1e-309"))[1] == "answer"
+    assert respond("x", "", fake("<tool_call>calculate</tool_call>", "1e20"))[1] == "answer"
     seen = []
     past = [{"role": "user", "content": "திருக்குறள் தெரியுமா?"}, {"role": "assistant", "content": "ஆமா."}]
     respond("ஒண்ணு சொல்லுங்க", "style", lambda msgs, tools=None: "" if tools else seen.append(msgs) or "சரி.", past)

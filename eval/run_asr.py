@@ -6,6 +6,7 @@
 """
 import argparse
 import csv
+import hashlib
 import json
 import statistics
 import sys
@@ -57,19 +58,33 @@ ASR_PROMPT = ("You are a speech recognizer. The user speaks Tamil. Write down ex
               "and nothing else. Do not translate, answer or comment.")
 
 
+def output_path(model, manifest, out=None):
+    """Build a collision-free output JSONL path while preserving eval/data/<dataset>/test.tsv naming."""
+    if out is not None:
+        return Path(out)
+    m = Path(manifest).resolve()
+    if m.parent.parent == (HERE / "data").resolve() and m.stem == "test":
+        return HERE / "results" / f"{model}_{m.parent.name}.jsonl"
+    parts = [p for p in (m.parent.parent.name, m.parent.name, m.stem) if p]
+    digest = hashlib.sha1(str(m).encode("utf-8")).hexdigest()[:8]
+    return HERE / "results" / f"{model}_{'_'.join(parts)}_{digest}.jsonl"
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("model", choices=["indicconformer", "indictranscribe", "minicpmo"])
     p.add_argument("--manifest", default=HERE / "data/fleurs_ta/test.tsv")
+    p.add_argument("--out", type=Path, help="explicit output JSONL path")
     p.add_argument("--limit", type=int)
     a = p.parse_args()
 
-    rows = list(csv.reader(open(a.manifest), delimiter="\t"))[: a.limit]
+    with open(a.manifest, encoding="utf-8") as mf:
+        rows = list(csv.reader(mf, delimiter="\t"))[: a.limit]
     run = globals()[a.model]()
-    out = HERE / "results" / f"{a.model}_{Path(a.manifest).parent.name}.jsonl"
-    out.parent.mkdir(exist_ok=True)
+    out = output_path(a.model, a.manifest, a.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
     pairs, secs, audio = [], [], 0.0
-    with open(out, "w") as f:
+    with open(out, "w", encoding="utf-8") as f:
         for i, (uid, wav, ref) in enumerate(rows):
             t = time.perf_counter()
             hyp = run(wav)
@@ -81,5 +96,7 @@ if __name__ == "__main__":
                 print(f"REF {ref}\nHYP {hyp}\n")
 
     w, c = score(pairs)
+    rtf = f"{sum(secs) / audio:.2f}" if audio > 0 else "n/a"
+    med = f"{statistics.median(secs):.2f}s/utt" if secs else "n/a"
     print(f"{a.model}: n={len(rows)} WER={w:.1%} CER={c:.1%} "
-          f"median={statistics.median(secs):.2f}s/utt RTF={sum(secs) / audio:.2f} -> {out}")
+          f"median={med} RTF={rtf} -> {out}")

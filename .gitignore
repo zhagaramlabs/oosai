@@ -9,3 +9,8 @@ paper/*.log
 paper/*.blg
 paper/*.out
 data/
+.env
+.env.*
+.claude/settings.local.json
+*.pem
+.DS_Store

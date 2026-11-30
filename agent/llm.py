@@ -15,6 +15,17 @@ from huggingface_hub import snapshot_download
 LLAMA = Path.home() / "ai/llama.cpp/build/bin/llama-server"
 
 
+def _stop_server(server):
+    if server.poll() is not None:
+        return
+    server.terminate()
+    try:
+        server.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        server.kill()
+        server.wait()
+
+
 class Sarvam:
     def __init__(self, port=19110):
         self.url, self.calls = f"http://127.0.0.1:{port}", []  # calls: every /completion response, for timing
@@ -22,14 +33,24 @@ class Sarvam:
         server = subprocess.Popen([str(LLAMA), "-m", str(model), "--host", "127.0.0.1", "--port", str(port),
                                    "-ngl", "99", "-c", "8192", "--jinja"],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        atexit.register(server.terminate)
+        self.server = server
+        atexit.register(_stop_server, server)
         for _ in range(300):
+            rc = server.poll()
+            if rc is not None:
+                raise RuntimeError(f"llama-server exited early with code {rc}")
             try:
-                urllib.request.urlopen(self.url + "/health", timeout=1)
-                return
+                with urllib.request.urlopen(self.url + "/health", timeout=1):
+                    return
             except OSError:
+                if server.poll() is not None:
+                    raise RuntimeError(f"llama-server exited early with code {server.returncode}")
                 time.sleep(1)
+        _stop_server(server)
         raise RuntimeError("llama-server did not start")
+
+    def close(self):
+        _stop_server(self.server)
 
     def post(self, path, body):
         req = urllib.request.Request(self.url + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
